@@ -1,4 +1,5 @@
 import Combine
+import CoreData
 import Foundation
 import os
 import UIKit
@@ -27,6 +28,10 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         }
     }
 
+    // An overlapping import must repeat its ID lookup if another response inserted treatments
+    // while it was waiting. Keep this revision on main with the treatment mutations.
+    @MainActor private var treatmentImportRevision = 0
+
     /// Plain snapshot used by queued historical BG replacement.
     ///
     /// Replacement may wait for an active replacement upload and split a large payload into several
@@ -35,6 +40,8 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
     private struct BgReadingReplacementPayload {
         let timeStamp: Date
         let dictionaryRepresentationForNightscoutUpload: [String: Any]
+        let revision = UUID()
+        var obeysUploadSchedule = false
     }
     
     // MARK: - public properties
@@ -124,6 +131,42 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
     private var bgReadingsReplacementBlocksDirectLiveUpload = false
     private var pendingDirectBgUploadAfterReplacement = false
     private var pendingDirectBgUploadLastConnectionStatusChangeTimeStamp: Date?
+    static let historicalBgQueueKey = "nightscoutHistoricalBgQueue"
+
+    private lazy var pendingHistoricalBgReplacements: [Date: BgReadingReplacementPayload] = {
+        let queue = UserDefaults.standard.dictionary(forKey: Self.historicalBgQueueKey)
+        guard queue?["destination"] as? String == bgUploadDestination,
+              let entries = queue?["entries"] as? [[String: Any]] else { return [:] }
+        var readings = [Date: BgReadingReplacementPayload]()
+        for entry in entries {
+            guard let date = entry["timestamp"] as? Date,
+                  let payload = entry["payload"] as? [String: Any] else { continue }
+            readings[date] = BgReadingReplacementPayload(timeStamp: date, dictionaryRepresentationForNightscoutUpload: payload,
+                                                         obeysUploadSchedule: entry["obeysUploadSchedule"] as? Bool ?? false)
+        }
+        return readings
+    }()
+
+    private lazy var pendingHistoricalBgDestination =
+        UserDefaults.standard.dictionary(forKey: Self.historicalBgQueueKey)?["destination"] as? String
+
+    private func saveHistoricalBgQueue() {
+        // Keep unsent corrections across restarts and scoped to the original site.
+        guard let destination = pendingHistoricalBgDestination, !pendingHistoricalBgReplacements.isEmpty else {
+            UserDefaults.standard.removeObject(forKey: Self.historicalBgQueueKey)
+            return
+        }
+        let entries = pendingHistoricalBgReplacements.values.map {
+            ["timestamp": $0.timeStamp, "payload": $0.dictionaryRepresentationForNightscoutUpload,
+             "obeysUploadSchedule": $0.obeysUploadSchedule] as [String: Any]
+        }
+        UserDefaults.standard.set(["destination": destination, "entries": entries], forKey: Self.historicalBgQueueKey)
+    }
+
+    private var bgUploadDestination: String {
+        let defaults = UserDefaults.standard
+        return "\(defaults.nightscoutUrl ?? "")|\(defaults.nightscoutPort)"
+    }
 
     /// The LibreLinkUp sensor start currently being posted to Nightscout.
     /// This closes the short window between starting the request and persisting its success.
@@ -394,6 +437,9 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
               shouldAllowNightscoutBgPostProcessingWrites()
         else { return }
 
+        if pendingHistoricalBgReplacements.removeValue(forKey: timeStampOfBgReadingToDelete) != nil {
+            saveHistoricalBgQueue()
+        }
         Task {
             let defaultHalfWindowInSeconds = ConstantsNightscout.minimiumTimeBetweenTwoReadingsInMinutes * 60.0 / 2.0
             await deleteBgReadingEntriesAtNightscout(fromTimeStamp: timeStampOfBgReadingToDelete.addingTimeInterval(-defaultHalfWindowInSeconds), toTimeStamp: timeStampOfBgReadingToDelete.addingTimeInterval(defaultHalfWindowInSeconds))
@@ -417,17 +463,68 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         // that whole delayed path caused crashes when the dictionary payload was
         // rebuilt later on.
         let dateFormatter = Date.ISODateFormatter()
-        let bgReadingsToReplace = bgReadings.sorted(by: { $0.timeStamp < $1.timeStamp }).map {
-            var dictionaryRepresentation = $0.dictionaryRepresentationForNightscoutUpload(reuseDateFormatter: dateFormatter)
-            // Let Nightscout retain or create its own MongoDB ID. Its long-standing
-            // sysTime + type upsert then replaces the reading without deleting it first.
-            dictionaryRepresentation.removeValue(forKey: "_id")
-            return BgReadingReplacementPayload(timeStamp: $0.timeStamp, dictionaryRepresentationForNightscoutUpload: dictionaryRepresentation)
+        // The Watch owns delivery of its adjusted value. Local smoothing may still update the iPhone's history.
+        func iPhoneCanRewrite(_ reading: BgReading) -> Bool {
+            !(reading.watchNightscoutOwned && reading.watchAdjustedValue != nil)
         }
-        let bgReadingTimeStampsToDelete = Array(Set(bgReadingsToDelete.map { $0.timeStamp })).sorted()
-        guard bgReadingsToReplace.count > 0 || bgReadingTimeStampsToDelete.count > 0 else { return }
+        let bgReadingsToReplace = bgReadings
+            .filter { !NightscoutImportService.isImportedBgReadingID($0.id) }
+            .filter(iPhoneCanRewrite)
+            .sorted { $0.timeStamp < $1.timeStamp }
+            .map {
+                var dictionaryRepresentation = $0.dictionaryRepresentationForNightscoutUpload(reuseDateFormatter: dateFormatter)
+                // Preserve Nightscout's sysTime + type upsert behavior.
+                dictionaryRepresentation.removeValue(forKey: "_id")
+                return BgReadingReplacementPayload(timeStamp: $0.timeStamp, dictionaryRepresentationForNightscoutUpload: dictionaryRepresentation)
+            }
+        let bgReadingTimeStampsToDelete = Set(bgReadingsToDelete
+            .filter(iPhoneCanRewrite)
+            .map(\.timeStamp)).sorted()
+        enqueueBgReadingReplacements(bgReadingsToReplace, deletions: bgReadingTimeStampsToDelete, blocksDirectLiveUpload: blocksDirectLiveUpload)
+    }
 
-        let newestTimeStamp = bgReadingsToReplace.last?.timeStamp
+    /// Recovered sensor readings can arrive after the normal upload cursor has passed them.
+    func uploadRecoveredDexcomReadings(_ readings: [BgReading]) {
+        guard UserDefaults.standard.nightscoutEnabled, UserDefaults.standard.nightscoutUrl != nil,
+              UserDefaults.standard.nightscoutAPIKey != nil || UserDefaults.standard.nightscoutToken != nil,
+              shouldAllowNightscoutBgWrites() else { return }
+        let formatter = Date.ISODateFormatter()
+        let payloads = readings.filter {
+            $0.calculatedValue > 0 && !$0.isSuppressedByFiveMinuteCadence && !$0.watchNightscoutOwned
+        }.map { reading in
+            let trend = bgReadingsAccessor.historicalUploadTrend(for: reading)
+            var payload = reading.dictionaryRepresentationForNightscoutUpload(
+                reuseDateFormatter: formatter, direction: BgReading.slopeName(slope: trend.slope, hidden: trend.hidden)
+            )
+            // Use the same timestamp and type upsert as historical replacements.
+            payload.removeValue(forKey: "_id")
+            return BgReadingReplacementPayload(timeStamp: reading.timeStamp, dictionaryRepresentationForNightscoutUpload: payload,
+                                               obeysUploadSchedule: true)
+        }
+        guard !payloads.isEmpty else { return }
+        trace("Nightscout queued %{public}d recovered G7 readings", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager,
+              type: .info, payloads.count)
+        let destination = bgUploadDestination
+        if pendingHistoricalBgDestination != destination {
+            pendingHistoricalBgReplacements.removeAll()
+            pendingHistoricalBgDestination = destination
+        }
+        for payload in payloads { pendingHistoricalBgReplacements[payload.timeStamp] = payload }
+        saveHistoricalBgQueue()
+        if historicalBgUploadScheduleAllowsWrites { enqueueBgReadingReplacements([]) }
+    }
+
+    private var historicalBgUploadScheduleAllowsWrites: Bool {
+        let defaults = UserDefaults.standard
+        return !defaults.nightscoutUseSchedule || defaults.nightscoutSchedule?.indicatesOn(forWhen: Date()) != false
+    }
+
+    private func enqueueBgReadingReplacements(_ readings: [BgReadingReplacementPayload], deletions: [Date] = [], blocksDirectLiveUpload: Bool = false) {
+        let destination = bgUploadDestination
+        guard !readings.isEmpty || !deletions.isEmpty ||
+                (pendingHistoricalBgDestination == destination && !pendingHistoricalBgReplacements.isEmpty) else { return }
+
+
         let previousReplacementTask = bgReadingsReplacementTask
         let replacementTaskIdentifier = UUID().uuidString
 
@@ -441,7 +538,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
             // The user can turn off Nightscout BG upload while a replacement task is queued.
             // Re-check the write permission after waiting so the delayed task
             // does not continue uploading BG values anyway.
-            guard self.shouldAllowNightscoutBgWrites() else {
+            guard self.bgUploadDestination == destination, self.shouldAllowNightscoutBgWrites() else {
                 if self.bgReadingsReplacementTaskIdentifier == replacementTaskIdentifier {
                     self.bgReadingsReplacementTask = nil
                     self.bgReadingsReplacementTaskIdentifier = nil
@@ -452,27 +549,35 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                 return
             }
 
-            await self.deleteBgReadingEntriesAtNightscout(timeStamps: bgReadingTimeStampsToDelete)
-            let uploadSucceeded = await self.uploadBgReadingsReplacementChunksToNightscout(bgReadings: bgReadingsToReplace)
-
-            if uploadSucceeded, let newestTimeStamp = newestTimeStamp {
-                let currentTimeStampLatestNightscoutUploadedBgReading = UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading ?? .distantPast
-                let minimiumTimeBetweenTwoReadingsInMinutes = UserDefaults.standard.storeFrequentReadingsInNightscout ? ConstantsNightscout.minimiumTimeBetweenTwoReadingsInMinutesFrequentUploads : ConstantsNightscout.minimiumTimeBetweenTwoReadingsInMinutes
-                let replacementHandoffTimeStamp = newestTimeStamp.addingTimeInterval(-minimiumTimeBetweenTwoReadingsInMinutes * 60.0)
-
-                // A historical overwrite can finish only a few seconds before the next live reading.
-                // If the latest uploaded Nightscout timestamp is moved all the
-                // way to the newest overwritten reading, the next live cycle can
-                // think that the new reading is still inside the normal upload
-                // cadence and skip it completely.
-                //
-                // Move the Nightscout handoff back by one upload cadence so the
-                // next truly new reading is still allowed through, while the
-                // overwritten reading itself remains too close to be uploaded
-                // again in the normal direct path.
-                if replacementHandoffTimeStamp > currentTimeStampLatestNightscoutUploadedBgReading {
-                    UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading = replacementHandoffTimeStamp
+            if self.pendingHistoricalBgDestination != destination {
+                self.pendingHistoricalBgReplacements.removeAll()
+                self.pendingHistoricalBgDestination = destination
+            }
+            for var reading in readings {
+                if self.pendingHistoricalBgReplacements[reading.timeStamp]?.obeysUploadSchedule == true {
+                    reading.obeysUploadSchedule = true
                 }
+                self.pendingHistoricalBgReplacements[reading.timeStamp] = reading
+            }
+            for date in deletions {
+                self.pendingHistoricalBgReplacements.removeValue(forKey: date)
+            }
+
+            self.saveHistoricalBgQueue()
+
+            // Wait for Nightscout to acknowledge a newer direct upload before changing its current reading.
+            await self.deleteBgReadingEntriesAtNightscout(timeStamps: deletions)
+            let latestUploaded = UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading ?? .distantPast
+            let scheduleAllowsWrites = self.historicalBgUploadScheduleAllowsWrites
+            let eligible = self.pendingHistoricalBgReplacements.values
+                .filter { $0.timeStamp < latestUploaded && (!$0.obeysUploadSchedule || scheduleAllowsWrites) }
+                .sorted { $0.timeStamp < $1.timeStamp }
+            if await self.uploadBgReadingsReplacementChunksToNightscout(bgReadings: eligible, destination: destination),
+               self.pendingHistoricalBgDestination == destination, self.bgUploadDestination == destination {
+                for reading in eligible where self.pendingHistoricalBgReplacements[reading.timeStamp]?.revision == reading.revision {
+                    self.pendingHistoricalBgReplacements.removeValue(forKey: reading.timeStamp)
+                }
+                self.saveHistoricalBgQueue()
             }
 
             guard self.bgReadingsReplacementTaskIdentifier == replacementTaskIdentifier else { return }
@@ -506,6 +611,12 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                     DispatchQueue.main.async {
                         self.deviceStatus = NightscoutDeviceStatus()
                         self.profile = NightscoutProfile()
+                        if keyPathEnum == .nightscoutUrl || keyPathEnum == .nightscoutPort {
+                            self.pendingHistoricalBgReplacements.removeAll()
+                            self.pendingHistoricalBgDestination = nil
+                            self.saveHistoricalBgQueue()
+                            UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading = nil
+                        }
                     }
                     // apikey or nightscout api key change is triggered by user, should not be done within 200 ms
                     if keyValueObserverTimeKeeper.verifyKey(forKey: keyPathEnum.rawValue, withMinimumDelayMilliSeconds: 200) {
@@ -633,7 +744,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         
         // get the latest treatments from the last maxTreatmentsDaysToUpload days
         // this includes treatments in with treatmentDeleted = true
-        let treatmentsToSync = treatmentEntryAccessor.getLatestTreatments(limit: ConstantsNightscout.maxTreatmentsToUpload)
+        let treatmentsToSync = treatmentEntryAccessor.getLatestTreatments(limit: ConstantsNightscout.maxTreatmentsToUpload, nightscoutOnly: true)
         
         // **************************************************************************************************
         // start with uploading treatments that are in status not uploaded and have no id yet (ie never uploaded to NS before) - and off course not deleted
@@ -1148,6 +1259,11 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
             return
         }
 
+        // Keep the source which this response belongs to. Reading it only after the HTTP reply
+        // would allow a previous server's treatments to be imported after a settings change.
+        let sourceURL = UserDefaults.standard.nightscoutUrl
+        let sourcePort = UserDefaults.standard.nightscoutPort
+
         // query for treatments older than maxHoursTreatmentsToDownload
         let queries = [URLQueryItem(name: "find[created_at][$gte]", value: String(Date(timeIntervalSinceNow: TimeInterval(hours: -ConstantsNightscout.maxHoursTreatmentsToDownload)).ISOStringFromDate()))]
         
@@ -1172,63 +1288,79 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
             do {
                 // Try to serialize the data
                 if let treatmentNSResponses = try TreatmentNSResponse.arrayFromData(data) {
-                    // Be sure to use the correct thread.
-                    // Running in the completionHandler thread will result in issues.
-                    self.coreDataManager.mainManagedObjectContext.performAndWait {
-                        if treatmentNSResponses.count > 0 {
-                            trace("in getLatestTreatmentsNSResponses, %{public}@ treatments downloaded", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, treatmentNSResponses.count.description)
-                        }
-                        
-                        // newTreatmentsIfRequired will iterate through downloaded treatments and if any in it is not yet known then create an instance of TreatmentEntry for each new one
-                        // amountOfNewTreatments is the amount of new TreatmentEntries, just for tracing
-                        let amountOfNewTreatments = self.newTreatmentsIfRequired(treatmentNSResponses: treatmentNSResponses)
-                        
-                        if amountOfNewTreatments > 0 {
-                            trace("in getLatestTreatmentsNSResponses, %{public}@ new treatmentEntries created", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfNewTreatments.description)
-                        }
-                        
-                        // main goal of the function is not to upload, but to download. However the response from NS will be used to verify if it has any of the treatments that has no id yet in coredata
-                        let amountMarkedAsUploaded = self.checkIfUploaded(forTreatmentEntries: treatmentsToSync, inTreatmentNSResponses: treatmentNSResponses)
-                        
-                        if amountMarkedAsUploaded > 0 {
-                            trace("in getLatestTreatmentsNSResponses, %{public}@ treatmentEntries found in response which were not yet marked as uploaded", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountMarkedAsUploaded.description)
-                        }
-                        
-                        let amountOfUpdatedTreatments = self.checkIfChangedAtNightscout(forTreatmentEntries: treatmentsToSync, inTreatmentNSResponses: treatmentNSResponses)
-                        
-                        if amountOfUpdatedTreatments > 0 {
-                            trace("in getLatestTreatmentsNSResponses, %{public}@ treatmentEntries found that were updated at NS and updated locally", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfUpdatedTreatments.description)
-                        }
-                        
-                        // Bulk results may be truncated. Confirm missing records individually before
-                        // applying remote deletions to local treatments.
-                        let totalActivity = amountOfNewTreatments + amountMarkedAsUploaded + amountOfUpdatedTreatments
-                        if totalActivity > 0 {
-                            trace("in getLatestTreatmentsNSResponses, Nightscout sync summary: new = %{public}@, markedUploaded = %{public}@, updated = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfNewTreatments.description, amountMarkedAsUploaded.description, amountOfUpdatedTreatments.description)
-                        }
-                        
-                        self.coreDataManager.saveChanges()
-                        
-                        let siteURL = UserDefaults.standard.nightscoutUrl
-                        let sitePort = UserDefaults.standard.nightscoutPort
-                        self.reconcileRemoteTreatmentDeletions(treatments: treatmentsToSync, downloaded: treatmentNSResponses, lookup: { remoteID, finished in
-                            let queries = [URLQueryItem(name: "find[_id]", value: remoteID), URLQueryItem(name: "count", value: "1")]
-                            self.performHTTPRequest(path: self.nightscoutTreatmentPath, queries: queries, httpMethod: "GET") { data, result in
-                                // A response from a previous source must not remove current local data.
-                                guard UserDefaults.standard.nightscoutUrl == siteURL,
-                                      UserDefaults.standard.nightscoutPort == sitePort,
-                                      UserDefaults.standard.dataFlowPolicy.importsTreatmentsFromNightscout else {
-                                    finished(nil, false)
-                                    return
-                                }
-                                finished(data, result.successFull())
+                    // Per-treatment existence fetches here blocked main long enough for a scene
+                    // update watchdog termination. Resolve IDs on the private context, then return
+                    // to main for the existing mutation, save and reconciliation steps.
+                    Task { @MainActor in
+                        do {
+                            if treatmentNSResponses.count > 0 {
+                                trace("in getLatestTreatmentsNSResponses, %{public}@ treatments downloaded", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, treatmentNSResponses.count.description)
                             }
-                        }) { deleted in
-                            // Include deletions so the normal sync completion refreshes the list and chart.
-                            completionHandler(.success(amountOfUpdatedTreatments + amountOfNewTreatments + deleted))
+                            let deviceTreatments = treatmentsToSync.filter {
+                                $0.managedObjectContext != nil && !$0.isDeleted && ($0.meterReadingIdentifier != nil || $0.penDoseIdentifier != nil)
+                            }
+                            let amountOfNewTreatments = try await self.newTreatmentsIfRequired(
+                                treatmentNSResponses: treatmentNSResponses,
+                                sourceURL: sourceURL, sourcePort: sourcePort,
+                                pendingDeviceUploads: deviceTreatments
+                            )
+
+                            if amountOfNewTreatments > 0 {
+                                trace("in getLatestTreatmentsNSResponses, %{public}@ new treatmentEntries created", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfNewTreatments.description)
+                            }
+                        
+                            let liveTreatments = treatmentsToSync.filter { $0.managedObjectContext != nil && !$0.isDeleted }
+                            let amountMarkedAsUploaded = self.acknowledgeUploadedTreatments(
+                                liveTreatments.filter { $0.meterReadingIdentifier == nil && $0.penDoseIdentifier == nil },
+                                responses: treatmentNSResponses,
+                                excluding: Set(deviceTreatments.filter { $0.managedObjectContext != nil && !$0.isDeleted }.map(\.id))
+                            ).count
+                        
+                            if amountMarkedAsUploaded > 0 {
+                                trace("in getLatestTreatmentsNSResponses, %{public}@ treatmentEntries found in response which were not yet marked as uploaded", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountMarkedAsUploaded.description)
+                            }
+                        
+                            let amountOfUpdatedTreatments = self.checkIfChangedAtNightscout(forTreatmentEntries: liveTreatments, inTreatmentNSResponses: treatmentNSResponses)
+                        
+                            if amountOfUpdatedTreatments > 0 {
+                                trace("in getLatestTreatmentsNSResponses, %{public}@ treatmentEntries found that were updated at NS and updated locally", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfUpdatedTreatments.description)
+                            }
+                        
+                            // Bulk results may be truncated. Confirm missing records individually before
+                            // applying remote deletions to local treatments.
+                            let totalActivity = amountOfNewTreatments + amountMarkedAsUploaded + amountOfUpdatedTreatments
+                            if totalActivity > 0 {
+                                trace("in getLatestTreatmentsNSResponses, Nightscout sync summary: new = %{public}@, markedUploaded = %{public}@, updated = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, amountOfNewTreatments.description, amountMarkedAsUploaded.description, amountOfUpdatedTreatments.description)
+                            }
+                        
+                            self.coreDataManager.saveChanges()
+                        
+                            let siteURL = UserDefaults.standard.nightscoutUrl
+                            let sitePort = UserDefaults.standard.nightscoutPort
+                            self.reconcileRemoteTreatmentDeletions(treatments: liveTreatments, downloaded: treatmentNSResponses, lookup: { remoteID, finished in
+                                let queries = [URLQueryItem(name: "find[_id]", value: remoteID), URLQueryItem(name: "count", value: "1")]
+                                self.performHTTPRequest(path: self.nightscoutTreatmentPath, queries: queries, httpMethod: "GET") { data, result in
+                                    // A response from a previous source must not remove current local data.
+                                    guard UserDefaults.standard.nightscoutUrl == siteURL,
+                                          UserDefaults.standard.nightscoutPort == sitePort,
+                                          UserDefaults.standard.dataFlowPolicy.importsTreatmentsFromNightscout else {
+                                        finished(nil, false)
+                                        return
+                                    }
+                                    finished(data, result.successFull())
+                                }
+                            }) { deleted in
+                                // Include deletions so the normal sync completion refreshes the list and chart.
+                                completionHandler(.success(amountOfUpdatedTreatments + amountOfNewTreatments + deleted))
+                            }
+                        } catch {
+                            // A failed ID lookup must not be treated as an empty database, which
+                            // would import existing treatments a second time. Leave this pass failed.
+                            trace("in getLatestTreatmentsNSResponses, treatment import failed: %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .error, error.localizedDescription)
+                            completionHandler(.failed)
                         }
                     }
-                    
+
                 } else {
                     if let dataAsString = String(bytes: data, encoding: .utf8) {
                         trace("in getLatestTreatmentsNSResponses, JSON serialization failed. data = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, dataAsString)
@@ -1494,6 +1626,13 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         // master Nightscout BG upload switch immediately stops all BG writes.
         guard shouldAllowNightscoutBgWrites() else { return }
 
+        // Retry corrections even when there are no new readings left to upload.
+        let latestUploaded = UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading ?? .distantPast
+        if bgReadingsReplacementTask == nil,
+           pendingHistoricalBgReplacements.keys.contains(where: { $0 < latestUploaded }) {
+            enqueueBgReadingReplacements([])
+        }
+
         // get readings to upload, limit to x days, x = ConstantsNightscout.maxBgReadingsDaysToUpload
         var timeStamp = Date(timeIntervalSinceNow: TimeInterval(-ConstantsNightscout.maxBgReadingsDaysToUpload))
         
@@ -1509,9 +1648,20 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         // Historical records imported from this same Nightscout site are local read-only copies.
         // Excluding their namespaced IDs prevents a download/upload feedback loop when the normal
         // uploader cursor is older than the newly imported range.
+        var watchOwnedCount = 0
         let uploadCandidates = bgReadingsAccessor
             .getLatestBgReadings(limit: nil, fromDate: timeStamp, forSensor: nil, ignoreRawData: true, ignoreCalculatedValue: false)
-            .filter { !NightscoutImportService.isImportedBgReadingID($0.id) }
+            .filter {
+                guard !NightscoutImportService.isImportedBgReadingID($0.id) else { return false }
+                let eligible = DirectWatchUploadRouting.shouldUploadFromPhone(service: .nightscout,
+                    watchNightscoutOwned: $0.watchNightscoutOwned,
+                    watchDexcomShareOwned: $0.watchDexcomShareOwned)
+                if !eligible { watchOwnedCount += 1 }
+                return eligible
+            }
+        if watchOwnedCount > 0 {
+            trace("iPhone Nightscout upload skipped %{public}@ Watch-owned readings", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, watchOwnedCount.description)
+        }
         let filteredBgReadingsToUpload = uploadCandidates.filter(minimumTimeBetweenTwoReadingsInMinutes: minimiumTimeBetweenTwoReadingsInMinutes, lastConnectionStatusChangeTimeStamp: lastConnectionStatusChangeTimeStamp, timeStampLastProcessedBgReading: timeStamp)
         var bgReadingsToUpload = Array(filteredBgReadingsToUpload.reversed())
         
@@ -1532,24 +1682,31 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
             
             // map readings to dictionaryRepresentation
             let dateFormatter = Date.ISODateFormatter()
-            let bgReadingsDictionaryRepresentation = bgReadingsToUpload.map { $0.dictionaryRepresentationForNightscoutUpload(reuseDateFormatter: dateFormatter) }
+            let bgReadingsDictionaryRepresentation = bgReadingsToUpload.map { reading in
+                let trend = bgReadingsAccessor.historicalUploadTrend(for: reading)
+                return reading.dictionaryRepresentationForNightscoutUpload(
+                    reuseDateFormatter: dateFormatter, direction: BgReading.slopeName(slope: trend.slope, hidden: trend.hidden)
+                )
+            }
             
             // store the timestamp of the newest reading in this uploaded batch
             // the array is sorted oldest first at this point
             let timeStampLastReadingToUpload = bgReadingsToUpload.last?.timeStamp
             
+            let destination = bgUploadDestination
             uploadData(dataToUpload: bgReadingsDictionaryRepresentation, httpMethod: nil, path: nightscoutEntriesPath, completionHandler: {
                 // change timeStampLatestNightscoutUploadedBgReading
                 if let timeStampLastReadingToUpload = timeStampLastReadingToUpload {
-                    trace("in uploadBgReadingsToNightscout, in uploadBgReadingsToNightscout, upload succeeded, timeStampLatestNightscoutUploadedBgReading = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, troubleshooting: .detailed(.integration(name: .nightscout, activity: .succeeded(itemCount: bgReadingsToUpload.count))), timeStampLastReadingToUpload.formatted(date: .abbreviated, time: .standard))
+                    trace("iPhone Nightscout upload accepted: readings=%{public}@, newest=%{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .info, troubleshooting: .detailed(.integration(name: .nightscout, activity: .succeeded(itemCount: bgReadingsToUpload.count))), bgReadingsToUpload.count.description, timeStampLastReadingToUpload.ISO8601Format())
                     
-                    UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading = timeStampLastReadingToUpload
-                    
-                    // callAgainNeeded means we've limit the amount of readings because size was too big
-                    // if so a new upload is needed
-                    if callAgainNeeded {
-                        // do this in the main thread because the readings are fetched with the main mainManagedObjectContext
-                        DispatchQueue.main.async {
+                    DispatchQueue.main.async {
+                        guard self.bgUploadDestination == destination else { return }
+                        let previousUpload = UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading ?? .distantPast
+                        UserDefaults.standard.timeStampLatestNightscoutUploadedBgReading = max(previousUpload, timeStampLastReadingToUpload)
+                        if self.pendingHistoricalBgReplacements.keys.contains(where: { $0 < timeStampLastReadingToUpload }) {
+                            self.enqueueBgReadingReplacements([])
+                        }
+                        if callAgainNeeded {
                             self.uploadBgReadingsToNightscout(lastConnectionStatusChangeTimeStamp: lastConnectionStatusChangeTimeStamp)
                         }
                     }
@@ -1584,10 +1741,11 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         }
     }
 
-    private func uploadBgReadingsReplacementChunksToNightscout(bgReadings: [BgReadingReplacementPayload]) async -> Bool {
+    private func uploadBgReadingsReplacementChunksToNightscout(bgReadings: [BgReadingReplacementPayload], destination: String) async -> Bool {
         guard bgReadings.count > 0 else { return true }
 
         for chunkStartIndex in stride(from: 0, to: bgReadings.count, by: ConstantsNightscout.maxReadingsToUpload) {
+            guard bgUploadDestination == destination, shouldAllowNightscoutBgWrites() else { return false }
             let chunkEndIndex = min(chunkStartIndex + ConstantsNightscout.maxReadingsToUpload, bgReadings.count)
             let bgReadingsChunk = Array(bgReadings[chunkStartIndex..<chunkEndIndex])
             let bgReadingsDictionaryRepresentation = bgReadingsChunk.map { $0.dictionaryRepresentationForNightscoutUpload }
@@ -1620,7 +1778,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
             trace("in uploadDataAndGetResponse, size of data to upload : %{public}@", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, dataToUploadAsJSON.count.description)
             
             // trace data to upload as string in debug  mode
-            if let dataToUploadAsJSONAsString = String(bytes: dataToUploadAsJSON, encoding: .utf8) {
+            if path != nightscoutEntriesPath, let dataToUploadAsJSONAsString = String(bytes: dataToUploadAsJSON, encoding: .utf8) {
                 trace("in uploadDataAndGetResponse, data to upload : %{public}@", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, dataToUploadAsJSONAsString)
             }
             
@@ -1667,7 +1825,9 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                         // before leaving the function, call completionhandler with result
                         // also trace either debug or error, depending on result
                         defer {
-                            if !nightscoutResult.successFull() {
+                            if path == self.nightscoutEntriesPath {
+                                trace("iPhone Nightscout entries response: HTTP=%{public}@, bytes=%{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, (response as? HTTPURLResponse)?.statusCode.description ?? "none", (data?.count ?? 0).description)
+                            } else if !nightscoutResult.successFull() {
                                 trace("in uploadDataAndGetResponse, data received = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .error, dataAsString)
                                 
                             } else {
@@ -1680,7 +1840,8 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                         
                         // error cases
                         if let error = error {
-                            trace("in uploadDataAndGetResponse, failed to upload, error = %{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .error, troubleshooting: .detailed(.integration(name: .nightscout, activity: .failed)), error.localizedDescription)
+                            let diagnostic = error as NSError
+                            trace("in uploadDataAndGetResponse, failed to upload, error = %{public}@ code=%{public}@", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .error, troubleshooting: .detailed(.integration(name: .nightscout, activity: .failed)), diagnostic.domain, diagnostic.code.description)
                             
                             nightscoutResult = NightscoutResult.failed
                             
@@ -1784,6 +1945,8 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         // map treatments to dictionaryRepresentation
         let dateFormatter = Date.ISODateFormatter()
         let treatmentsDictionaryRepresentation = treatmentsToUpload.map { $0.dictionaryRepresentationForNightscoutUpload(reuseDateFormatter: dateFormatter) }
+        let sourceURL = UserDefaults.standard.nightscoutUrl
+        let sourcePort = UserDefaults.standard.nightscoutPort
         
         // The responsedata will contain, in serialized json, the treatments ids assigned by the server.
         uploadDataAndGetResponse(dataToUpload: treatmentsDictionaryRepresentation, httpMethod: nil, path: nightscoutTreatmentPath) { (responseData: Data?, result: NightscoutResult) in
@@ -1807,7 +1970,11 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                 if let treatmentNSresponses = try TreatmentNSResponse.arrayFromData(responseData) {
                     // run in main thread because TreatmenEntry instances are craeted or updated
                     self.coreDataManager.mainManagedObjectContext.performAndWait {
-                        let amount = self.checkIfUploaded(forTreatmentEntries: treatmentsToUpload, inTreatmentNSResponses: treatmentNSresponses)
+                        guard UserDefaults.standard.nightscoutUrl == sourceURL, UserDefaults.standard.nightscoutPort == sourcePort else {
+                            completionHandler(.failed)
+                            return
+                        }
+                        let amount = self.acknowledgeUploadedTreatments(treatmentsToUpload, responses: treatmentNSresponses).count
                         
                         trace("in uploadTreatmentsToNightscout, %{public}@ treatmentEntries uploaded", log: self.oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, amount.description)
                         
@@ -1891,7 +2058,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         var otherTreatmentEntries: [TreatmentEntry] = []
         let treatmentToUpdateIdSplitted = treatmentToUpdate.id.split(separator: "-")
         if treatmentToUpdateIdSplitted.count > 0 {
-            otherTreatmentEntries = treatmentEntryAccessor.getTreatments(thatContainId: String(treatmentToUpdateIdSplitted[0])).filter { treatment in !treatment.treatmentdeleted }
+            otherTreatmentEntries = treatmentEntryAccessor.getTreatments(thatContainId: String(treatmentToUpdateIdSplitted[0])).filter { treatment in !treatment.treatmentdeleted && treatment.canSyncWithNightscout }
         }
         
         // iterate through otherTreatmentEntries with the same starting id (ie id that starts with same string ad treatment to delete)
@@ -1901,6 +2068,9 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                 switch otherTreatmentEntry.treatmentType {
                 case .Insulin:
                     treatmentToUploadToNightscoutAsDictionary["insulin"] = otherTreatmentEntry.value
+                    if treatmentToUploadToNightscoutAsDictionary["notes"] == nil {
+                        treatmentToUploadToNightscoutAsDictionary["notes"] = otherTreatmentEntry.notesForNightscoutSync
+                    }
                 case .Carbs:
                     treatmentToUploadToNightscoutAsDictionary["carbs"] = otherTreatmentEntry.value
                 case .Exercise:
@@ -1942,7 +2112,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         var otherTreatmentEntries: [TreatmentEntry] = []
         let treatmentToDeleteIdSplitted = treatmentToDelete.id.split(separator: "-")
         if treatmentToDeleteIdSplitted.count > 0 {
-            otherTreatmentEntries = treatmentEntryAccessor.getTreatments(thatContainId: String(treatmentToDeleteIdSplitted[0])).filter { treatment in !treatment.treatmentdeleted || (treatment.treatmentdeleted && treatment.id == treatmentToDelete.id) }
+            otherTreatmentEntries = treatmentEntryAccessor.getTreatments(thatContainId: String(treatmentToDeleteIdSplitted[0])).filter { treatment in treatment.canSyncWithNightscout && (!treatment.treatmentdeleted || treatment.id == treatmentToDelete.id) }
         }
         
         // if otherTreatmentEntries size > 1, then the treatmentToDelete will not be deleted, but an update will be sent to Nightscout, with the other treatments with same starting id, in this update, and wihtout the treatment to be deleted
@@ -1959,6 +2129,9 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                     // Add another treatment entry when one already exists. Otherwise create it.
                     if treatmentToUpdateAsDictionary != nil {
                         treatmentToUpdateAsDictionary?[otherTreatmentEntry.treatmentType.nightscoutFieldname()] = otherTreatmentEntry.value
+                        if otherTreatmentEntry.treatmentType == .Insulin, treatmentToUpdateAsDictionary?["notes"] == nil {
+                            treatmentToUpdateAsDictionary?["notes"] = otherTreatmentEntry.notesForNightscoutSync
+                        }
                     } else {
                         treatmentToUpdateAsDictionary = otherTreatmentEntry.dictionaryRepresentationForNightscoutUpload()
                     }
@@ -2078,7 +2251,7 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
                             treatmentEntry.enteredBy = treatmentNSResponse.enteredBy
                         }
 
-                        if treatmentNSResponse.notes != treatmentEntry.notes {
+                        if treatmentNSResponse.notes != treatmentEntry.notesForNightscoutSync {
                             treatmentUpdated = true
                             treatmentEntry.notes = treatmentNSResponse.notes
                         }
@@ -2097,63 +2270,108 @@ public class NightscoutSyncManager: NSObject, ObservableObject {
         return amountOfUpdatedTreatmentEntries
     }
     
-    /// Verifies for each treatmentEntriy, if not yet uploaded and if empty id, then  if there is a matching  treatmentNSResponses and if yes reads the id (for new treatmentEntries) from the treatmentNSResponse and stores in the treatmentEntry
-    /// - parameters:
-    ///     - forTreatmentEntries : treatmentEntries to check if they are uploaded
-    ///     - inTreatmentNSResponses : responses downloaded from NS, in which to search for the treatmentEntries
-    /// - returns:amount of new  treatmentEntries found
-    ///
-    /// - !! does not save to coredata
-    private func checkIfUploaded(forTreatmentEntries treatmentEntries: [TreatmentEntry], inTreatmentNSResponses treatmentNSResponses: [TreatmentNSResponse]) -> Int {
-        // used to trace how many new treatmenEntries are created
-        var amountOfNewTreatmentEntries = 0
-        
-        for treatmentEntry in treatmentEntries {
-            if !treatmentEntry.uploaded && treatmentEntry.id == TreatmentEntry.EmptyId {
-                for treatmentNSResponse in treatmentNSResponses {
-                    if treatmentNSResponse.matchesTreatmentEntry(treatmentEntry) {
-                        // Found the treatment
-                        treatmentEntry.uploaded = true
-                        
-                        // Sets the id
-                        treatmentEntry.id = treatmentNSResponse.id
-                        
-                        amountOfNewTreatmentEntries = amountOfNewTreatmentEntries + 1
-                        
-                        trace("in checkIfUploaded, set uploaded to true for TreatmentEntry with date %{public}@", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, treatmentNSResponse.createdAt.toStringForTrace(timeStyle: .full, dateStyle: .long))
-                        
-                        break
-                    }
+    /// Assigns each Nightscout response ID to at most one local treatment, without saving.
+    func acknowledgeUploadedTreatments(_ treatments: [TreatmentEntry], responses: [TreatmentNSResponse], excluding knownIDs: Set<String> = []) -> Set<String> {
+        let liveTreatments = treatments.filter { $0.managedObjectContext != nil && !$0.isDeleted }
+        var claimedIDs = knownIDs.union(liveTreatments.map(\.id))
+        var acknowledgedIDs = Set<String>()
+        for treatment in liveTreatments where !treatment.uploaded && treatment.id == TreatmentEntry.EmptyId {
+            guard let response = responses.first(where: { response in
+                guard !claimedIDs.contains(response.id) else { return false }
+                if treatment.penDoseIdentifier != nil || treatment.meterReadingIdentifier != nil {
+                    guard response.enteredBy == treatment.enteredBy else { return false }
                 }
+                return response.matchesTreatmentEntry(treatment)
+            }) else {
+                continue
             }
+
+            // A deletion made during the upload still needs the server ID for its DELETE request.
+            treatment.uploaded = !treatment.treatmentdeleted
+            treatment.id = response.id
+            claimedIDs.insert(response.id)
+            acknowledgedIDs.insert(response.id)
         }
-        
-        return amountOfNewTreatmentEntries
+        return acknowledgedIDs
     }
     
-    /// filters on treatments that are net yet known, and for those creates a TreatMentEntry
-    /// - parameters:
-    ///     - treatmentNSResponses : array of TreatmentNSResponse
-    /// - returns: number of newly created TreatmentEntry's
-    ///
-    /// !! new treatments are stored in coredata after calling this function - no saveChanges to coredata is done here in this function
-    private func newTreatmentsIfRequired(treatmentNSResponses: [TreatmentNSResponse]) -> Int {
-        // returnvalue
+    /// Resolves existing IDs off-main, then creates missing treatments on main without saving.
+    /// The caller retains the existing save, upload acknowledgement and deletion reconciliation order.
+    @MainActor func newTreatmentsIfRequired(
+        treatmentNSResponses: [TreatmentNSResponse],
+        sourceURL: String? = UserDefaults.standard.nightscoutUrl,
+        sourcePort: Int = UserDefaults.standard.nightscoutPort,
+        pendingDeviceUploads: [TreatmentEntry] = []
+    ) async throws -> Int {
+        let mainContext = coreDataManager.mainManagedObjectContext
+        let context = coreDataManager.privateManagedObjectContext
+        let downloadedIDs = treatmentNSResponses.map(\.id)
+        let pendingTreatments = mainContext.insertedObjects.union(mainContext.updatedObjects)
+            .union(mainContext.deletedObjects).compactMap { $0 as? TreatmentEntry }
+
+        // This replaces one main-thread SQL lookup per downloaded treatment with one private
+        // fetch for the response's IDs. Do not use treatmentsToSync as the existence set: it only
+        // contains the latest 50 entries, while a download can contain hundreds of older entries.
+        var existingIDs: [NSManagedObjectID: String]
+        var revision: Int
+        repeat {
+            try Task.checkCancellation()
+            revision = treatmentImportRevision
+            existingIDs = try await context.perform {
+                let request: NSFetchRequest<TreatmentEntry> = TreatmentEntry.fetchRequest()
+                request.predicate = NSPredicate(format: "id IN %@", downloadedIDs)
+                request.returnsObjectsAsFaults = false
+                let treatments = try context.fetch(request)
+                // Return values and object IDs only. Include soft-deleted entries, as the previous
+                // existence check did, and include pending parent changes before its asynchronous save.
+                return Dictionary(uniqueKeysWithValues: treatments.map { ($0.objectID, $0.id) })
+            }
+            // Awaiting the store allows another response to insert and save on main. Its save
+            // can clear insertedObjects before this response resumes, so the pending-object
+            // overlay alone is insufficient. Refresh only a lookup made stale by that insertion.
+        } while revision != treatmentImportRevision
+        try Task.checkCancellation()
+        // The HTTP request and the private lookup both yield. Reject a response from an old
+        // source before creating anything or continuing with acknowledgements and deletions.
+        guard UserDefaults.standard.nightscoutUrl == sourceURL,
+              UserDefaults.standard.nightscoutPort == sourcePort,
+              UserDefaults.standard.dataFlowPolicy.importsTreatmentsFromNightscout else {
+            throw CancellationError()
+        }
+
+        // A local insertion or ID edit may not have reached the parent yet. Overlay main's
+        // pending objects after the fetch, including changes made while that fetch was waiting.
+        let pending = Set(pendingTreatments).union(mainContext.insertedObjects.compactMap { $0 as? TreatmentEntry })
+            .union(mainContext.updatedObjects.compactMap { $0 as? TreatmentEntry })
+            .union(mainContext.deletedObjects.compactMap { $0 as? TreatmentEntry })
+        for treatment in pending {
+            existingIDs.removeValue(forKey: treatment.objectID)
+            if treatment.managedObjectContext != nil, !treatment.isDeleted {
+                existingIDs[treatment.objectID] = treatment.id
+            }
+        }
+        var knownIDs = Set(existingIDs.values)
+        // A retry can find the upload in the download before the original reply arrived.
+        let acknowledgedIDs = acknowledgeUploadedTreatments(pendingDeviceUploads, responses: treatmentNSResponses, excluding: knownIDs)
+        knownIDs.formUnion(acknowledgedIDs)
         var numberOfNewTreatments = 0
-        
         for treatmentNSResponse in treatmentNSResponses {
-            if !treatmentEntryAccessor.existsTreatmentWithId(treatmentNSResponse.id) {
-                if treatmentNSResponse.asNewTreatmentEntry(nsManagedObjectContext: coreDataManager.mainManagedObjectContext) != nil {
-                    numberOfNewTreatments = numberOfNewTreatments + 1
-                    
+            if !knownIDs.contains(treatmentNSResponse.id) {
+                if treatmentNSResponse.asNewTreatmentEntry(nsManagedObjectContext: mainContext) != nil {
+                    // The old fetch saw earlier insertions in this same pass. Preserve that
+                    // behaviour for duplicate response IDs without performing another SQL query.
+                    knownIDs.insert(treatmentNSResponse.id)
+                    numberOfNewTreatments += 1
                     trace("in newTreatmentsIfRequired, new treatmentEntry created with id %{public}@ and date %{public}@", log: oslog, category: ConstantsLog.categoryNightscoutSyncManager, type: .debug, treatmentNSResponse.id, treatmentNSResponse.createdAt.toStringForTrace(timeStyle: .long, dateStyle: .long))
                 }
             }
         }
-        
+        if numberOfNewTreatments > 0 || !acknowledgedIDs.isEmpty {
+            treatmentImportRevision += 1
+        }
         return numberOfNewTreatments
     }
-    
+
     private func callMessageHandler(withCredentialVerificationResult success: Bool, error: Error?) {
         // define the title text
         var title = TextsNightscout.verificationSuccessfulAlertTitle

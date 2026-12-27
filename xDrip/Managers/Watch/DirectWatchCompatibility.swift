@@ -1,6 +1,6 @@
 //
 //  DirectWatchCompatibility.swift
-//  xDrip
+//  xdripswift
 //
 //  Created by Paul Plant on 13/10/26.
 //  Copyright © 2026 Johan Degraeve. All rights reserved.
@@ -66,5 +66,53 @@ enum DirectWatchCompatibility {
             // just because a rename failed while readings were waiting to sync.
             return legacy
         }
+    }
+}
+
+
+/// Live replies stay below WatchConnectivity's message limit while retaining the complete log.
+enum DirectWatchLogReply {
+    static let requestTimeout: TimeInterval = 8
+    static let maximumBytes = 2_000_000
+    // Outgoing replies also carry legacy aliases, so leave room for both copies.
+    static let chunkBytes = 24_000
+    static let requestIDKey = "directWatchLogRequestID"
+    static let offsetKey = "directWatchLogOffset"
+    static let totalBytesKey = "directWatchLogTotalBytes"
+    static let dataKey = "directWatchLogData"
+
+    /// Keep the most recent complete UTF-8 lines within the attachment size limit.
+    static func snapshot(lines: [String], limit: Int = maximumBytes) -> Data {
+        var remaining = limit
+        var recent: [String] = []
+        for line in lines.reversed() {
+            let bytes = line.utf8.count + 1
+            if bytes > limit { continue }
+            guard bytes <= remaining else { break }
+            recent.append(line)
+            remaining -= bytes
+        }
+        guard !recent.isEmpty else { return Data() }
+        return Data((recent.reversed().joined(separator: "\n") + "\n").utf8)
+    }
+
+    static func payload(data: Data, requestID: String, offset: Int) -> [String: Any]? {
+        guard !data.isEmpty, data.count <= maximumBytes, offset >= 0, offset < data.count else { return nil }
+        let end = min(offset + chunkBytes, data.count)
+        return [requestIDKey: requestID, offsetKey: offset, totalBytesKey: data.count,
+                dataKey: data.subdata(in: offset..<end)]
+    }
+
+    static func append(_ payload: [String: Any], requestID: String, to data: Data, totalBytes: Int?) -> (data: Data, totalBytes: Int)? {
+        let payload = DirectWatchCompatibility.normalized(payload)
+        guard payload[requestIDKey] as? String == requestID,
+              let offset = payload[offsetKey] as? Int, offset == data.count,
+              let total = payload[totalBytesKey] as? Int, total > 0, total <= maximumBytes,
+              totalBytes == nil || totalBytes == total,
+              let chunk = payload[dataKey] as? Data, !chunk.isEmpty, chunk.count <= chunkBytes,
+              data.count + chunk.count <= total else { return nil }
+        var combined = data
+        combined.append(chunk)
+        return (combined, total)
     }
 }

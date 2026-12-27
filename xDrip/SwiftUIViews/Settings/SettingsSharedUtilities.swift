@@ -7,8 +7,10 @@
 //
 
 import SwiftUI
+import Combine
 import UIKit
 import MessageUI
+import WatchConnectivity
 
 /// Storage contract used by the native SwiftUI time-schedule editor.
 protocol TimeSchedule {
@@ -23,7 +25,6 @@ enum SettingsSegueIdentifier: String {
     case settingsToAlertSettings
     case settingsToM5StackSettings
     case settingsToSchedule
-    case settingsToLoopDelaySchedule
 }
 
 final class SettingsRouter: ObservableObject {
@@ -58,7 +59,6 @@ struct SettingsRoute: Hashable {
         case alertEditor(AlertEntryEditorMode, AlertsSettingsViewModel)
         case m5Stack
         case timeSchedule(TimeSchedule)
-        case loopDelaySchedule
         case dataManagement(DataManagementFlow)
         case troubleshootingLog
         case incomingBackup(IncomingBackupRequest)
@@ -78,6 +78,53 @@ struct SettingsRoute: Hashable {
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+    }
+}
+
+struct SettingsReportAttachment: Sendable {
+    let name: String
+    let data: Data
+
+    var mimeType: String { name == CrashDiagnosticReport.filename ? "application/json" : "text/plain" }
+}
+
+struct SettingsReportShare: Identifiable, Sendable {
+    let id = UUID()
+    let directory: URL
+    let files: [URL]
+}
+
+/// Email and sharing use the same files. Copy the ready crash snapshot along with any requested Watch logs.
+enum SettingsIssueReportFiles {
+    @MainActor static func attachments(watchLogData: Data?, crashData: Data? = CrashDiagnostics.shared.attachment()) -> [SettingsReportAttachment] {
+        let traces = Trace.getTraceFilesInData()
+        var files = zip(traces.1, traces.0).map { SettingsReportAttachment(name: $0.0, data: $0.1) }
+        let appInfo = Trace.getAppInfoFileAsData()
+        if let data = appInfo.0 { files.append(SettingsReportAttachment(name: appInfo.1, data: data)) }
+        if let watchLogData {
+            files.append(SettingsReportAttachment(name: SettingsActionPresenter.traceWatchLogFilename, data: watchLogData))
+        }
+        if let crashData {
+            files.append(SettingsReportAttachment(name: CrashDiagnosticReport.filename, data: crashData))
+        }
+        return files
+    }
+
+    static func createShare(_ attachments: [SettingsReportAttachment], in parent: URL = FileManager.default.temporaryDirectory) throws -> SettingsReportShare {
+        guard !attachments.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        let directory = parent.appendingPathComponent("IssueReport-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            let files = try attachments.map { attachment in
+                let url = directory.appendingPathComponent(URL(fileURLWithPath: attachment.name).lastPathComponent)
+                try attachment.data.write(to: url, options: .atomic)
+                return url
+            }
+            return SettingsReportShare(directory: directory, files: files)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 }
 
@@ -197,12 +244,14 @@ struct SettingsSection {
     let title: String?
     let iconSymbolName: String?
     let footer: String?
+    let footerIndicator: SettingsIndicator?
     let rows: [SettingsRow]
 
-    init(title: String? = nil, iconSymbolName: String? = nil, footer: String? = nil, rows: [SettingsRow]) {
+    init(title: String? = nil, iconSymbolName: String? = nil, footer: String? = nil, footerIndicator: SettingsIndicator? = nil, rows: [SettingsRow]) {
         self.title = title
         self.iconSymbolName = iconSymbolName
         self.footer = footer
+        self.footerIndicator = footerIndicator
         self.rows = rows
     }
 }
@@ -326,14 +375,13 @@ enum SettingsRowAction {
     case legacy(action: () -> SettingsSelectedRowAction, rowIndex: Int, viewModel: SettingsViewModelProtocol)
     case run(() -> Void)
     case showMessage(title: String, message: String?)
-    case sendTraceEmail
     case troubleshootingLog
 
     var prefersDisclosure: Bool {
         switch self {
         case .textEntry, .selectionList, .settingsScreen, .dataManagement, .troubleshootingLog:
             return true
-        case .legacy, .run, .showMessage, .sendTraceEmail:
+        case .legacy, .run, .showMessage:
             return false
         }
     }
@@ -396,6 +444,27 @@ enum SettingsReloadScope {
     case row(section: Int, row: Int)
 }
 
+enum IssueReportWatchConnection: Equatable {
+    case dexcom(DirectWatchConnectionIdentity, sensorStart: Date, watchID: String?)
+    case libre(DirectWatchPolicyControls.Standby.ID)
+
+    init?(dexcom: DirectWatchConfiguration?, standby: DirectWatchPolicyControls.Standby?, selectedWatchID: String?) {
+        if let standby, standby.state == .ready, standby.id.binding.watchID == selectedWatchID {
+            self = .libre(standby.id)
+        } else if let dexcom {
+            self = .dexcom(dexcom.connectionIdentity, sensorStart: dexcom.sensorStartDate, watchID: selectedWatchID)
+        } else {
+            return nil
+        }
+    }
+
+    @MainActor static func current() -> Self? {
+        let watchID = WCSession.isSupported() ? DirectWatchSingleLinkPhoneCoordinator.selectedWatchID(for: .default) : nil
+        return Self(dexcom: DirectWatchSettings.configuration, standby: try? DirectWatchSettings.loadWatchStandby(),
+                    selectedWatchID: watchID)
+    }
+}
+
 final class SettingsActionPresenter: ObservableObject {
     @Published var alert: SettingsAlertContent?
     @Published var textEntry: SettingsTextEntryContent?
@@ -403,10 +472,43 @@ final class SettingsActionPresenter: ObservableObject {
     @Published var selectionList: SettingsSelectionListContent?
     @Published var datePicker: SettingsDatePickerContent?
 
-    private let router: SettingsRouter
+    @Published private(set) var preparingTraceEmail = false
+    @Published private(set) var includeTraceWatchLogs = false
+    @Published var traceShare: SettingsReportShare?
+    private var traceShareDirectory: URL?
+    private var traceShareRequest: (id: UUID, routeID: UUID?)?
+    private(set) var traceEmailAttachments: [SettingsReportAttachment] = []
+    private(set) var traceWatchLogData: Data?
+    static let traceWatchLogFilename = "Direct-to-Watch.log"
 
-    init(router: SettingsRouter) {
+    private let router: SettingsRouter
+    private let traceNotifications: NotificationCenter
+    private let traceUptime: () -> TimeInterval
+    private let traceWatchConnection: @MainActor () -> IssueReportWatchConnection?
+    private let traceCanSendMail: () -> Bool
+    private let traceAttachments: @MainActor (Data?) -> [SettingsReportAttachment]
+    private var traceReportRouteID: UUID?
+    private var traceLogConnection: IssueReportWatchConnection?
+    private var traceRequest: (id: String, connection: IssueReportWatchConnection, deadline: TimeInterval, routeID: UUID?)?
+    private var traceLogObserver: AnyCancellable?
+    private var traceTimeout: DispatchWorkItem?
+
+    init(router: SettingsRouter, traceNotifications: NotificationCenter = .default,
+         traceUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         traceWatchConnection: @escaping @MainActor () -> IssueReportWatchConnection? = { IssueReportWatchConnection.current() },
+         traceCanSendMail: @escaping () -> Bool = { MFMailComposeViewController.canSendMail() },
+         traceAttachments: @escaping @MainActor (Data?) -> [SettingsReportAttachment] = { SettingsIssueReportFiles.attachments(watchLogData: $0) }) {
         self.router = router
+        self.traceNotifications = traceNotifications
+        self.traceUptime = traceUptime
+        self.traceWatchConnection = traceWatchConnection
+        self.traceCanSendMail = traceCanSendMail
+        self.traceAttachments = traceAttachments
+    }
+
+    deinit {
+        if let directory = traceShareDirectory { try? FileManager.default.removeItem(at: directory) }
+        traceTimeout?.cancel()
     }
 
     /// Shows the simple message alert requested by a Settings view model.
@@ -527,21 +629,175 @@ final class SettingsActionPresenter: ObservableObject {
         router.show(.datePicker(datePicker))
     }
 
-    func requestTraceEmail() {
-        guard MFMailComposeViewController.canSendMail() else {
+    @MainActor func requestTraceEmail() {
+        guard !preparingTraceEmail, !router.showsTraceEmail, traceShare == nil, traceShareRequest == nil, confirmation == nil else { return }
+        guard traceCanSendMail() else {
             showMessage(title: Texts_Common.warning, message: Texts_SettingsView.emailNotConfigured)
             return
         }
 
+        guard validateTraceWatchAttachment() else { return }
+        traceEmailAttachments = traceAttachments(traceWatchLogData)
+        router.showsTraceEmail = true
+    }
+
+    @MainActor var traceWatchLogsAvailable: Bool { traceWatchConnection() != nil }
+
+    @discardableResult @MainActor func requestTraceShare() -> Task<Void, Never>? {
+        guard !preparingTraceEmail, !router.showsTraceEmail, traceShare == nil, traceShareRequest == nil, confirmation == nil else { return nil }
+        guard validateTraceWatchAttachment() else { return nil }
+        let request = (id: UUID(), routeID: router.path.last?.id)
+        traceShareRequest = request
+        let attachments = traceAttachments(traceWatchLogData)
+        // Write the share files off the main thread and discard them if the user leaves the report.
+        let staging = Task.detached(priority: .utility) {
+            try? SettingsIssueReportFiles.createShare(attachments)
+        }
+        return Task { [weak self] in
+            let share = await staging.value
+            guard let self, self.traceShareRequest?.id == request.id, self.router.path.last?.id == request.routeID else {
+                if self?.traceShareRequest?.id == request.id { self?.traceShareRequest = nil }
+                if let share {
+                    await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: share.directory) }.value
+                }
+                return
+            }
+            self.traceShareRequest = nil
+            if let share {
+                self.traceShareDirectory = share.directory
+                self.traceShare = share
+            } else {
+                self.showMessage(title: Texts_Common.warning, message: Texts_SettingsView.reportShareFailed)
+            }
+        }
+    }
+
+    @MainActor func clearTraceShare() {
+        traceShare = nil
+        if let directory = traceShareDirectory { try? FileManager.default.removeItem(at: directory) }
+        traceShareDirectory = nil
+        cancelTraceEmailPreparation()
+    }
+
+    @MainActor private func validateTraceWatchAttachment() -> Bool {
+        guard includeTraceWatchLogs else { return true }
+        guard let connection = traceLogConnection, traceWatchConnection() == connection, traceWatchLogData != nil else {
+            failTraceWatchLogRequest()
+            return false
+        }
+        return true
+    }
+
+    @MainActor func confirmTraceWatchLogs(_ include: Bool) {
+        guard include else {
+            setIncludeTraceWatchLogs(false)
+            return
+        }
+        guard !includeTraceWatchLogs, traceWatchLogsAvailable, confirmation == nil else { return }
+        let routeID = router.path.last?.id
         confirmation = SettingsConfirmationContent(
-            title: Texts_HomeView.info,
-            message: Texts_SettingsView.describeProblem,
+            title: Texts_SettingsView.openWatchApp,
+            message: Texts_SettingsView.confirmWatchAppOpen,
             action: { [weak self] in
-                self?.confirmation = nil
-                self?.router.showsTraceEmail = true
+                guard let self else { return }
+                self.confirmation = nil
+                guard self.router.path.last?.id == routeID else { return }
+                self.setIncludeTraceWatchLogs(true)
             },
-            cancel: nil
+            cancel: { [weak self] in self?.confirmation = nil },
+            actionTitle: Texts_Common.yes
         )
+    }
+
+    @MainActor func setIncludeTraceWatchLogs(_ include: Bool) {
+        guard include != includeTraceWatchLogs else { return }
+        cancelTraceEmailPreparation()
+        guard include, let connection = traceWatchConnection() else { return }
+        includeTraceWatchLogs = true
+        traceReportRouteID = router.path.last?.id
+        traceLogConnection = connection
+        let id = UUID().uuidString
+        traceRequest = (id, connection, traceUptime() + DirectWatchLogReply.requestTimeout, traceReportRouteID)
+        preparingTraceEmail = true
+        // Listen before dispatch so an immediate failure cannot be missed.
+        traceLogObserver = traceNotifications.publisher(for: DirectWatchSettings.logsChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                let requestID = notification.userInfo?[DirectWatchSettings.logRequestIDKey] as? String
+                let data = notification.userInfo?[DirectWatchSettings.logDataKey] as? Data
+                let failed = notification.userInfo?[DirectWatchSettings.logsFailedKey] as? Bool == true
+                MainActor.assumeIsolated {
+                    self?.receiveTraceWatchLog(requestID: requestID, data: data, failed: failed)
+                }
+            }
+        let timeout = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.traceReportDeadlineReached(requestID: id) }
+        }
+        traceTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + DirectWatchLogReply.requestTimeout, execute: timeout)
+        traceNotifications.post(name: DirectWatchSettings.requestLogs, object: nil,
+                                userInfo: [DirectWatchSettings.logRequestIDKey: id])
+    }
+
+    @MainActor func receiveTraceWatchLog(requestID: String?, data: Data?, failed: Bool) {
+        guard let request = traceRequest, request.id == requestID else { return }
+        guard request.routeID == router.path.last?.id else {
+            cancelTraceEmailPreparation()
+            return
+        }
+        guard traceWatchConnection() == request.connection, traceUptime() < request.deadline else {
+            failTraceWatchLogRequest(timedOut: traceUptime() >= request.deadline)
+            return
+        }
+        if let data, !data.isEmpty, data.count <= DirectWatchLogReply.maximumBytes {
+            stopTraceWatchLogRequest()
+            // Keep the received bytes even if a later manual export replaces the shared file.
+            traceWatchLogData = data
+        } else if failed || data != nil {
+            failTraceWatchLogRequest()
+        }
+    }
+
+    @MainActor func traceReportDeadlineReached(requestID: String) {
+        guard traceRequest?.id == requestID else { return }
+        failTraceWatchLogRequest(timedOut: true)
+    }
+
+    @MainActor func traceReportConfigurationChanged() {
+        objectWillChange.send()
+        guard includeTraceWatchLogs, let connection = traceLogConnection else { return }
+        if traceWatchConnection() != connection { cancelTraceEmailPreparation() }
+    }
+
+    @MainActor func traceReportNavigationChanged() {
+        if let traceShareRequest, traceShareRequest.routeID != router.path.last?.id {
+            self.traceShareRequest = nil
+        }
+        guard includeTraceWatchLogs, traceReportRouteID != router.path.last?.id else { return }
+        cancelTraceEmailPreparation()
+    }
+
+    @MainActor private func stopTraceWatchLogRequest() {
+        traceRequest = nil
+        traceTimeout?.cancel()
+        traceTimeout = nil
+        traceLogObserver = nil
+        preparingTraceEmail = false
+    }
+
+    @MainActor func cancelTraceEmailPreparation() {
+        traceShareRequest = nil
+        traceEmailAttachments = []
+        stopTraceWatchLogRequest()
+        includeTraceWatchLogs = false
+        traceWatchLogData = nil
+        traceLogConnection = nil
+        traceReportRouteID = nil
+    }
+
+    @MainActor private func failTraceWatchLogRequest(timedOut: Bool = false) {
+        cancelTraceEmailPreparation()
+        showMessage(title: Texts_SettingsView.watchLogsNotReceived, message: timedOut ? Texts_SettingsView.watchLogsTimeout : Texts_SettingsView.watchLogsFailure)
     }
 
     func showTroubleshootingLog() {
@@ -576,8 +832,6 @@ final class SettingsActionPresenter: ObservableObject {
             if let timeSchedule = sender as? TimeSchedule {
                 router.show(.timeSchedule(timeSchedule))
             }
-        case SettingsSegueIdentifier.settingsToLoopDelaySchedule.rawValue:
-            router.show(.loopDelaySchedule)
         default:
             break
         }
@@ -864,9 +1118,16 @@ private struct SettingsNativeSectionView: View {
                 }
             } footer: {
                 if let footer = section.footer {
-                    Text(footer)
-                        .foregroundStyle(ConstantsUI.listSectionFooterTextColor)
-                        .padding(.bottom, ConstantsUI.listSectionFooterBottomPadding)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if let indicator = section.footerIndicator {
+                            Image(systemName: indicator.symbolName)
+                                .foregroundStyle(indicator.color)
+                                .accessibilityHidden(true)
+                        }
+                        Text(footer)
+                            .foregroundStyle(ConstantsUI.listSectionFooterTextColor)
+                    }
+                    .padding(.bottom, ConstantsUI.listSectionFooterBottomPadding)
                 }
             }
         }
@@ -1131,8 +1392,6 @@ private struct SettingsNativeRowView: View {
             reload(row.reloadScope ?? .section(sectionID))
         case let .showMessage(title, message):
             presenter.showMessage(title: title, message: message)
-        case .sendTraceEmail:
-            presenter.requestTraceEmail()
         case .troubleshootingLog:
             presenter.showTroubleshootingLog()
         case nil:

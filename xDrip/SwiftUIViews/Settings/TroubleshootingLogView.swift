@@ -96,6 +96,10 @@ final class TroubleshootingLogViewModel: ObservableObject {
 struct TroubleshootingLogView: View {
     @StateObject private var viewModel: TroubleshootingLogViewModel
     @State private var copied = false
+    @State private var reportShare: SettingsReportShare?
+    @State private var reportShareDirectory: URL?
+    @State private var sharePreparation: Task<Void, Never>?
+    @State private var shareFailed = false
     @State private var filterText = ""
     @State private var appliedFilterText = ""
     @FocusState private var filterFieldIsFocused: Bool
@@ -199,15 +203,24 @@ struct TroubleshootingLogView: View {
                 .accessibilityLabel(copied ? "Copied" : "Copy Troubleshooting Log")
                 .disabled(viewModel.reportText == nil)
 
-                ShareLink(item: viewModel.reportText ?? "") {
+                Button(action: shareReport) {
                     Image(systemName: "square.and.arrow.up")
                 }
                 .tint(ConstantsAppColors.toolbarAction)
                 .accessibilityLabel("Share Troubleshooting Log")
-                .disabled(viewModel.reportText == nil)
+                .disabled(viewModel.reportText == nil || sharePreparation != nil || reportShare != nil)
             }
         }
+        .sheet(item: $reportShare, onDismiss: clearReportShare) { share in
+            SettingsTraceShareView(files: share.files)
+        }
+        .alert(Texts_Common.warning, isPresented: $shareFailed) {
+            Button(Texts_Common.Ok, role: .cancel) {}
+        } message: {
+            Text(Texts_SettingsView.reportShareFailed)
+        }
         .onAppear(perform: viewModel.reload)
+        .onDisappear { sharePreparation?.cancel() }
     }
 
     /// Lives outside the `ScrollView` so the user can always refine or clear the query, including
@@ -435,7 +448,7 @@ struct TroubleshootingLogView: View {
             case .patientAliasChanged: return "person.text.rectangle.fill"
             case .credentialChanged: return "key.fill"
             case .followerVersionChanged: return "number.circle.fill"
-            case .postProcessingSettings: return "waveform.path.ecg.rectangle"
+            case .postProcessingWarningAcknowledged, .postProcessingSettings: return "waveform.path.ecg.rectangle"
             case .heartbeatSubscriptionsChanged: return "antenna.radiowaves.left.and.right"
             }
         case let .dataManagement(activity):
@@ -448,6 +461,13 @@ struct TroubleshootingLogView: View {
             switch activity {
             case .changed: return "pencil"
             case .deleted: return "trash.fill"
+            }
+        case let .novoPen(activity):
+            switch activity {
+            case .scan, .scanFailed, .penNotRegistered: return "wave.3.forward.circle"
+            case .added: return "plus.circle.fill"
+            case .forgotten: return "trash.fill"
+            case .typeChanged, .insulinChanged: return "pencil"
             }
         case let .treatment(activity):
             switch activity {
@@ -491,6 +511,8 @@ struct TroubleshootingLogView: View {
             return .orange
         case let .integration(_, activity) where activity == .failed || activity == .permissionDenied:
             return .orange
+        case .novoPen(.scanFailed), .novoPen(.penNotRegistered), .novoPen(.scan(_, _, false, _, _)):
+            return .orange
         case .sensorLabelScan(.failed):
             return .orange
         case let .alert(_, activity) where activity == .notificationsDenied:
@@ -520,6 +542,30 @@ struct TroubleshootingLogView: View {
         default:
             return ConstantsAppColors.navigationTint
         }
+    }
+
+    private func shareReport() {
+        guard let text = viewModel.reportText, sharePreparation == nil else { return }
+        sharePreparation = Task {
+            defer { sharePreparation = nil }
+            let share = await Task.detached(priority: .utility) {
+                let attachment = SettingsReportAttachment(name: ConstantsTrace.activityLogFileName, data: Data(text.utf8))
+                return try? SettingsIssueReportFiles.createShare([attachment])
+            }.value
+            if Task.isCancelled {
+                if let share { try? FileManager.default.removeItem(at: share.directory) }
+            } else if let share {
+                reportShareDirectory = share.directory
+                reportShare = share
+            } else {
+                shareFailed = true
+            }
+        }
+    }
+
+    private func clearReportShare() {
+        if let reportShareDirectory { try? FileManager.default.removeItem(at: reportShareDirectory) }
+        reportShareDirectory = nil
     }
 
     private func copyReport() {

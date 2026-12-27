@@ -161,27 +161,30 @@ struct TreatmentEditorView: View {
                         .foregroundStyle(Color(.colorPrimary))
                 }
                 .foregroundStyle(Color(.colorSecondary))
+                .disabled(viewModel.isMeterReading)
 
                 if viewModel.showsNumericValueEditor {
                     LabeledContent(Texts_TreatmentsView.value) {
                         HStack(spacing: 6) {
                             TextField(viewModel.valuePlaceholder, text: $viewModel.enteredValue)
-                                .keyboardType(viewModel.selectedType == .BasalInjection ? .numberPad : .decimalPad)
+                                .keyboardType(.decimalPad)
+                                .disabled(viewModel.isMeterReading)
                                 .multilineTextAlignment(.trailing)
                                 .textFieldStyle(.plain)
                                 .foregroundStyle(Color(.colorSecondary))
-                                .frame(minWidth: 72, maxWidth: 96, alignment: .trailing)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
 
                             Text(viewModel.unitText)
                                 .foregroundStyle(Color(.colorTertiary))
                         }
-                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
-                if viewModel.selectedType == .BasalInjection {
-                    LabeledContent(Texts_TreatmentsView.insulinDescription) {
-                        TextField(Texts_TreatmentsView.insulinDescriptionPlaceholder, text: $viewModel.enteredInsulinDescription)
+                if viewModel.showsInsulinDescriptionEditor {
+                    let isBasal = viewModel.selectedType == .BasalInjection
+                    LabeledContent(isBasal ? Texts_TreatmentsView.insulinDescription : Texts_NovoPen.insulinName) {
+                        TextField(isBasal ? Texts_TreatmentsView.insulinDescriptionPlaceholder : Texts_NovoPen.insulinNamePlaceholder,
+                                  text: $viewModel.enteredInsulinDescription)
                             .multilineTextAlignment(.trailing)
                             .textFieldStyle(.plain)
                             .foregroundStyle(Color(.colorSecondary))
@@ -212,10 +215,11 @@ struct TreatmentEditorView: View {
             Section {
                 LabeledContent(Texts_TreatmentsView.enteredBy) {
                     TextField(Texts_Common.unknown, text: $viewModel.enteredByValue)
+                        .disabled(viewModel.isMeterReading)
                         .multilineTextAlignment(.trailing)
                         .textFieldStyle(.plain)
                         .foregroundStyle(Color(.colorSecondary))
-                        .frame(minWidth: 120, maxWidth: 220, alignment: .trailing)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
 

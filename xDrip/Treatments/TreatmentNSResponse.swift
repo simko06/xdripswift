@@ -71,7 +71,7 @@ public struct TreatmentNSResponse {
             // must become exactly one injection, with no duplicate Note or active-insulin record.
             if nightscoutEventType?.caseInsensitiveCompare(ConstantsNightscout.noteEventType) == .orderedSame,
                let payload = BasalInjectionPayload.decode(from: dictionary["notes"] as? String) {
-                return [TreatmentNSResponse(id: id + TreatmentType.BasalInjection.idExtension(), createdAt: date, eventType: .BasalInjection, nightscoutEventType: ConstantsNightscout.noteEventType, value: Double(payload.units), valueSecondary: nil, enteredBy: enteredBy, notes: payload.insulinDescription.toNilIfLength0())]
+                return [TreatmentNSResponse(id: id + TreatmentType.BasalInjection.idExtension(), createdAt: date, eventType: .BasalInjection, nightscoutEventType: ConstantsNightscout.noteEventType, value: payload.units, valueSecondary: nil, enteredBy: enteredBy, notes: payload.insulinDescription.toNilIfLength0())]
             }
 
             if let carbs = dictionary["carbs"] as? Double {
@@ -81,9 +81,8 @@ public struct TreatmentNSResponse {
             }
             
             if let insulin = dictionary["insulin"] as? Double {
-                
-                treatmentNSResponses.append(TreatmentNSResponse(id: id + TreatmentType.Insulin.idExtension(), createdAt: date, eventType: .Insulin, nightscoutEventType: nightscoutEventType, value: insulin, valueSecondary: nil, enteredBy: enteredBy, notes: nil))
-                
+                let notes = bolusNotes(dictionary["notes"] as? String, eventType: nightscoutEventType)
+                treatmentNSResponses.append(TreatmentNSResponse(id: id + TreatmentType.Insulin.idExtension(), createdAt: date, eventType: .Insulin, nightscoutEventType: nightscoutEventType, value: insulin, valueSecondary: nil, enteredBy: enteredBy, notes: notes))
             }
             
             if nightscoutEventType == "Exercise", let duration = dictionary["duration"] as? Double {
@@ -164,6 +163,11 @@ public struct TreatmentNSResponse {
         
 	}
 	
+    static func bolusNotes(_ notes: String?, eventType: String?) -> String? {
+        guard eventType?.caseInsensitiveCompare(ConstantsNightscout.noteEventType) != .orderedSame else { return nil }
+        return notes?.toNilIfLength0()
+    }
+
 	/// Compares this TreatmentNSResponse to a given TreatmentEntry
 	public func matchesTreatmentEntry(_ entry: TreatmentEntry) -> Bool {
         
@@ -171,7 +175,7 @@ public struct TreatmentNSResponse {
             && entry.treatmentType == self.eventType
             && entry.value == self.value
             && entry.valueSecondary == (self.valueSecondary ?? 0)
-            && entry.notes == self.notes
+            && entry.notesForNightscoutSync == self.notes
         
 	}
 	
